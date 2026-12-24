@@ -227,6 +227,11 @@ class StudioDB:
             row = conn.execute("SELECT * FROM publish_jobs WHERE id = ?", (job_id,)).fetchone()
             return dict(row) if row else None
 
+    def delete_job(self, job_id: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM publish_jobs WHERE id = ?", (job_id,))
+            return cur.rowcount > 0
+
     def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._conn() as conn:
             rows = conn.execute(

@@ -246,7 +246,7 @@ def create_app(
         try:
             return await tiktok.query_creator_info(open_id)
         except TikTokApiError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(status_code=422, detail=str(exc))
 
     @app.get("/studio/accounts/{open_id}/videos")
     async def studio_recent_videos(open_id: str, _auth: None = Depends(require_admin)) -> dict[str, Any]:
@@ -254,7 +254,7 @@ def create_app(
             videos = await tiktok.fetch_video_list(open_id)
             return {"videos": videos}
         except TikTokApiError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(status_code=422, detail=str(exc))
 
     async def _handle_publish_submission(
         *,
@@ -324,7 +324,7 @@ def create_app(
         try:
             return await execute_publish_job(db, tiktok, job_id)
         except TikTokApiError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(status_code=422, detail=str(exc))
 
     @app.post("/studio/publish")
     async def studio_publish(
@@ -418,6 +418,20 @@ def create_app(
     @app.get("/api/v1/jobs")
     async def api_list_jobs(_key: None = Depends(require_api_key), limit: int = 50) -> dict[str, Any]:
         return {"jobs": db.list_jobs(limit=min(limit, 200))}
+
+    @app.delete("/api/v1/jobs/{job_id}")
+    async def api_delete_job(job_id: str, _key: None = Depends(require_api_key)) -> dict[str, Any]:
+        job = db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        vp = job.get("video_path")
+        if vp:
+            try:
+                Path(vp).unlink(missing_ok=True)
+            except OSError:
+                pass
+        db.delete_job(job_id)
+        return {"deleted": True, "id": job_id}
 
     @app.get("/api/v1/jobs/{job_id}/status")
     async def api_job_status(job_id: str, _key: None = Depends(require_api_key)) -> dict[str, Any]:
