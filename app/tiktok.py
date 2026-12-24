@@ -57,12 +57,12 @@ class TikTokClient:
         self.db = db
         self._http = http
 
-    def build_authorize_url(self) -> tuple[str, str]:
+    def build_authorize_url(self, user_id: str = "") -> tuple[str, str]:
         if not self.settings.tiktok_client_key:
             raise TikTokApiError("TIKTOK_CLIENT_KEY is not configured.")
         state = secrets.token_urlsafe(24)
         verifier, challenge = generate_pkce()
-        self.db.save_oauth_state(state, verifier)
+        self.db.save_oauth_state(state, verifier, user_id=user_id)
         params = {
             "client_key": self.settings.tiktok_client_key,
             "scope": self.settings.tiktok_scopes,
@@ -90,10 +90,11 @@ class TikTokClient:
             desc = payload.get("error_description") or err
             raise TikTokApiError(f"{context}: {err} — {desc}")
 
-    async def exchange_code(self, code: str, state: str) -> dict[str, Any]:
-        verifier = self.db.pop_oauth_state(state)
-        if not verifier:
+    async def exchange_code(self, code: str, state: str) -> tuple[dict[str, Any], str]:
+        popped = self.db.pop_oauth_state(state)
+        if not popped:
             raise TikTokApiError("Invalid or expired OAuth state. Please try connecting again.")
+        verifier, owner_user_id = popped
         client, owned = await self._client()
         try:
             resp = await client.post(
@@ -122,8 +123,16 @@ class TikTokClient:
             scope = payload.get("scope", "")
 
             profile = await self.fetch_user_info(access_token)
+            if not owner_user_id:
+                user = self.db.get_or_create_tiktok_user(
+                    open_id,
+                    profile.get("display_name") or "",
+                    profile.get("username") or "",
+                )
+                owner_user_id = str(user["id"])
             record = {
                 "open_id": open_id,
+                "user_id": owner_user_id,
                 "username": profile.get("username") or "",
                 "display_name": profile.get("display_name") or profile.get("username") or open_id,
                 "avatar_url": profile.get("avatar_url") or "",
@@ -137,7 +146,7 @@ class TikTokClient:
                 "refresh_expires_at": refresh_expires_at,
             }
             self.db.upsert_account(record)
-            return record
+            return record, owner_user_id
         finally:
             if owned:
                 await client.aclose()

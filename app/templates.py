@@ -1,4 +1,4 @@
-"""HTML/CSS/JS views for Shorts Studio Pro (100% own-brand, TikTok UX-compliant)."""
+"""HTML/CSS/JS views for Shorts Studio Pro (public multi-user SaaS, TikTok UX-compliant)."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ a:hover { text-decoration: underline; }
   justify-content: space-between;
   padding: 14px 24px;
   border-bottom: 1px solid var(--border);
-  background: rgba(11, 15, 23, 0.92);
+  background: rgba(11, 15, 23, 0.94);
   position: sticky;
   top: 0;
   z-index: 20;
@@ -59,7 +59,7 @@ a:hover { text-decoration: underline; }
   letter-spacing: -0.01em;
 }
 .brand:hover { text-decoration: none; }
-.nav-links { display: flex; align-items: center; gap: 14px; }
+.nav-links { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 .btn {
   display: inline-flex;
   align-items: center;
@@ -82,7 +82,13 @@ a:hover { text-decoration: underline; }
   border-color: var(--accent);
 }
 .btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+.btn-tiktok {
+  background: #111827;
+  color: #ffffff;
+  border-color: rgba(34,211,238,0.5);
+}
 .btn-danger { border-color: rgba(248,113,113,0.45); color: var(--err); }
+.btn-sm { padding: 5px 10px; font-size: 12px; }
 .container { max-width: 1180px; margin: 0 auto; padding: 28px 20px 64px; }
 .card {
   background: var(--surface);
@@ -123,7 +129,7 @@ label.field-label {
   margin-bottom: 6px;
   color: var(--text);
 }
-input[type="text"], input[type="password"], input[type="datetime-local"], input[type="file"], select, textarea {
+input[type="text"], input[type="email"], input[type="password"], input[type="datetime-local"], input[type="file"], select, textarea {
   width: 100%;
   padding: 10px 12px;
   border-radius: 8px;
@@ -134,6 +140,7 @@ input[type="text"], input[type="password"], input[type="datetime-local"], input[
   font-family: inherit;
 }
 select:focus, textarea:focus, input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+.grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
 .grid-studio {
   display: grid;
   grid-template-columns: 320px 1fr;
@@ -175,6 +182,23 @@ select:focus, textarea:focus, input:focus { outline: 1px solid var(--accent); bo
   font-size: 14px;
 }
 .check-row.disabled { opacity: 0.5; }
+.divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 18px 0;
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.divider::before, .divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+.price { font-size: 30px; font-weight: 800; letter-spacing: -0.02em; margin: 10px 0; }
 .footer {
   border-top: 1px solid var(--border);
   padding: 20px 24px;
@@ -198,6 +222,8 @@ def _shell(title: str, app_name: str, body: str, nav_right: str = "") -> str:
   <header class="topbar">
     <a class="brand" href="/">{LOGO_SVG}<span>{html.escape(app_name)}</span></a>
     <nav class="nav-links">
+      <a href="/#features" class="muted">Features</a>
+      <a href="/#pricing" class="muted">Pricing</a>
       <a href="/terms" class="muted">Terms</a>
       <a href="/privacy" class="muted">Privacy</a>
       {nav_right}
@@ -207,83 +233,206 @@ def _shell(title: str, app_name: str, body: str, nav_right: str = "") -> str:
   <footer class="footer">
     &copy; 2026 Shorts Studio &middot; {html.escape(app_name)} &middot;
     <a href="/terms">Terms of Service</a> &middot;
-    <a href="/privacy">Privacy Policy</a>
+    <a href="/privacy">Privacy Policy</a> &middot;
+    <a href="mailto:support@pingbook.co">support@pingbook.co</a>
   </footer>
 </body>
 </html>"""
 
 
-def render_landing(app_name: str, logged_in: bool) -> str:
-    cta = (
-        '<a class="btn btn-primary" href="/studio">Open Publishing Studio</a>'
-        if logged_in
-        else '<a class="btn btn-primary" href="/login">Sign In to Studio</a>'
-    )
+def render_landing(app_name: str, user: dict[str, Any] | None) -> str:
+    if user:
+        nav_right = '<a class="btn btn-primary" href="/studio">Open Dashboard</a>'
+        hero_cta = '<a class="btn btn-primary" href="/studio">Go to Creator Dashboard</a>'
+    else:
+        nav_right = (
+            '<a class="btn" href="/login">Sign In</a>'
+            '<a class="btn btn-primary" href="/register">Create Free Account</a>'
+        )
+        hero_cta = (
+            '<a class="btn btn-primary" href="/register">Create Free Account</a>'
+            '<a class="btn btn-tiktok" href="/auth/tiktok/login">Continue with TikTok</a>'
+            '<a class="btn" href="/login">Sign In</a>'
+        )
+
     body = f"""
-    <section class="card" style="padding:36px; margin-bottom:24px;">
-      <span class="badge badge-ok">Official TikTok Creator Publishing Workspace</span>
-      <h1 style="font-size:34px; margin:14px 0 10px; letter-spacing:-0.02em;">{html.escape(app_name)}</h1>
-      <p style="max-width:680px; color:var(--muted); font-size:16px; margin-bottom:22px;">
-        Owned multi-channel vertical video production and TikTok direct publishing workspace built by Shorts Studio.
-        Connect your TikTok creator accounts via TikTok Login Kit, review live creator permissions, configure privacy,
-        interaction and commercial disclosure settings, and publish directly through the official TikTok Content Posting API.
+    <section class="card" style="padding:40px 32px; margin-bottom:28px;">
+      <span class="badge badge-ok">Creator Publishing Platform &middot; Built for Short-Form Video Teams</span>
+      <h1 style="font-size:38px; line-height:1.15; margin:16px 0 12px; letter-spacing:-0.025em; max-width:760px;">
+        Publish and schedule vertical videos across all your TikTok channels from one studio.
+      </h1>
+      <p style="max-width:680px; color:var(--muted); font-size:16px; margin-bottom:24px;">
+        {html.escape(app_name)} is a creator-first publishing platform for independent creators, media brands, and agencies.
+        Sign up in seconds, connect your TikTok accounts via TikTok Login Kit, review live creator permissions and privacy settings,
+        and publish directly with zero watermarks using the official TikTok Content Posting API.
       </p>
       <div style="display:flex; gap:12px; flex-wrap:wrap;">
-        {cta}
-        <a class="btn" href="/terms">Terms of Service</a>
-        <a class="btn" href="/privacy">Privacy Policy</a>
+        {hero_cta}
       </div>
     </section>
-    <section style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:16px;">
-      <div class="card">
-        <h3 style="margin-top:0;">Multi-Channel OAuth</h3>
-        <p class="muted">Connect and manage multiple vertical creator channels from one Shorts Studio Pro workspace using TikTok OAuth 2.0 with PKCE.</p>
+
+    <section id="features" style="margin-bottom:32px;">
+      <h2 style="margin:0 0 14px;">Everything creators need for compliant TikTok publishing</h2>
+      <div class="grid-3">
+        <div class="card">
+          <h3 style="margin-top:0;">1. Official TikTok Login Kit</h3>
+          <p class="muted">Sign in directly with TikTok or connect multiple creator accounts under one Shorts Studio Pro account using OAuth 2.0 with PKCE.</p>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0;">2. Live Creator Permission Sync</h3>
+          <p class="muted">Automatically queries each creator's available privacy options, interaction settings (Comment, Duet, Stitch), and video duration limits before every post.</p>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0;">3. Direct Post &amp; Scheduled Queue</h3>
+          <p class="muted">Upload vertical MP4s directly to TikTok or schedule releases in advance, complete with commercial content disclosures and real-time status tracking.</p>
+        </div>
       </div>
-      <div class="card">
-        <h3 style="margin-top:0;">Creator-Aware Direct Post</h3>
-        <p class="muted">Queries live creator privacy options, interaction permissions, and duration limits before every upload, with explicit user consent.</p>
+    </section>
+
+    <section id="how-it-works" class="card" style="margin-bottom:32px; padding:26px;">
+      <h2 style="margin-top:0;">How {html.escape(app_name)} works</h2>
+      <div class="grid-3">
+        <div>
+          <span class="badge">Step 1</span>
+          <h4>Create your free account</h4>
+          <p class="muted">Register with email and password or click <strong>Continue with TikTok</strong> to create your creator account immediately.</p>
+        </div>
+        <div>
+          <span class="badge">Step 2</span>
+          <h4>Connect your TikTok channels</h4>
+          <p class="muted">Authorize one or more TikTok accounts via TikTok's official consent screen and view your profile stats and recent videos.</p>
+        </div>
+        <div>
+          <span class="badge">Step 3</span>
+          <h4>Configure &amp; publish directly</h4>
+          <p class="muted">Pick your video, caption, privacy level, interaction controls, and commercial disclosure, then publish directly or schedule for prime time.</p>
+        </div>
       </div>
-      <div class="card">
-        <h3 style="margin-top:0;">Scheduled &amp; Direct Delivery</h3>
-        <p class="muted">Publish immediately or queue upcoming vertical videos with real-time TikTok status tracking and zero watermarks.</p>
+    </section>
+
+    <section id="pricing" style="margin-bottom:32px;">
+      <h2 style="margin:0 0 14px;">Simple, transparent pricing</h2>
+      <div class="grid-3">
+        <div class="card">
+          <span class="badge badge-ok">Starter</span>
+          <div class="price">$0 <span class="muted" style="font-size:14px; font-weight:500;">/ month</span></div>
+          <p class="muted">For solo creators getting started with direct TikTok publishing.</p>
+          <ul class="muted" style="padding-left:18px; margin-bottom:18px;">
+            <li>Up to 3 connected TikTok channels</li>
+            <li>Direct Post &amp; Inbox Draft delivery</li>
+            <li>Live creator info &amp; status tracking</li>
+          </ul>
+          <a class="btn btn-primary" href="/register" style="width:100%;">Start Free</a>
+        </div>
+        <div class="card" style="border-color: rgba(34,211,238,0.5);">
+          <span class="badge">Pro Creator</span>
+          <div class="price">$19 <span class="muted" style="font-size:14px; font-weight:500;">/ month</span></div>
+          <p class="muted">For active vertical-video creators managing multiple themed channels.</p>
+          <ul class="muted" style="padding-left:18px; margin-bottom:18px;">
+            <li>Up to 15 connected TikTok channels</li>
+            <li>Automated UTC prime-time scheduling</li>
+            <li>Video library sync &amp; priority support</li>
+          </ul>
+          <a class="btn" href="/register?plan=pro" style="width:100%;">Get Started</a>
+        </div>
+        <div class="card">
+          <span class="badge">Agency</span>
+          <div class="price">$49 <span class="muted" style="font-size:14px; font-weight:500;">/ month</span></div>
+          <p class="muted">For media studios and agencies operating large multi-channel rosters.</p>
+          <ul class="muted" style="padding-left:18px; margin-bottom:18px;">
+            <li>Unlimited connected TikTok channels</li>
+            <li>API publishing access &amp; batch queues</li>
+            <li>Dedicated email support</li>
+          </ul>
+          <a class="btn" href="/register?plan=agency" style="width:100%;">Create Agency Account</a>
+        </div>
       </div>
     </section>
     """
-    return _shell("Home", app_name, body, cta)
+    return _shell("Creator Publishing Platform", app_name, body, nav_right)
 
 
-def render_login(app_name: str, error: str = "") -> str:
+def render_login(app_name: str, error: str = "", info: str = "") -> str:
     err_html = f'<div class="alert alert-err">{html.escape(error)}</div>' if error else ""
+    info_html = f'<div class="alert alert-ok">{html.escape(info)}</div>' if info else ""
+    nav_right = '<a class="btn btn-primary" href="/register">Create Free Account</a>'
     body = f"""
-    <div class="card" style="max-width:440px; margin:48px auto;">
-      <h2 style="margin-top:0;">Sign In to {html.escape(app_name)}</h2>
-      <p class="muted" style="margin-bottom:18px;">Enter your Shorts Studio workspace password to manage connected TikTok channels and publish videos.</p>
+    <div class="card" style="max-width:440px; margin:36px auto; padding:28px;">
+      <h2 style="margin-top:0;">Sign in to {html.escape(app_name)}</h2>
+      <p class="muted" style="margin-bottom:18px;">Access your connected TikTok channels and creator publishing queue.</p>
+      {info_html}
       {err_html}
+      <a class="btn btn-tiktok" href="/auth/tiktok/login" style="width:100%;">Continue with TikTok</a>
+      <div class="divider">or sign in with email</div>
       <form method="post" action="/login">
+        <div style="margin-bottom:14px;">
+          <label class="field-label" for="email">Email Address</label>
+          <input id="email" name="email" type="email" required autofocus autocomplete="email" placeholder="you@example.com" />
+        </div>
         <div style="margin-bottom:16px;">
-          <label class="field-label" for="password">Workspace Password</label>
-          <input id="password" name="password" type="password" required autofocus autocomplete="current-password" />
+          <label class="field-label" for="password">Password</label>
+          <input id="password" name="password" type="password" required autocomplete="current-password" />
         </div>
         <button class="btn btn-primary" type="submit" style="width:100%;">Sign In</button>
       </form>
+      <p class="muted" style="text-align:center; margin:16px 0 0;">
+        New to {html.escape(app_name)}? <a href="/register">Create a free account</a>
+      </p>
     </div>
     """
-    return _shell("Sign In", app_name, body)
+    return _shell("Sign In", app_name, body, nav_right)
+
+
+def render_register(app_name: str, error: str = "", plan: str = "free") -> str:
+    err_html = f'<div class="alert alert-err">{html.escape(error)}</div>' if error else ""
+    nav_right = '<a class="btn" href="/login">Sign In</a>'
+    body = f"""
+    <div class="card" style="max-width:460px; margin:36px auto; padding:28px;">
+      <h2 style="margin-top:0;">Create your free {html.escape(app_name)} account</h2>
+      <p class="muted" style="margin-bottom:18px;">Start connecting TikTok channels and publishing vertical videos in minutes.</p>
+      {err_html}
+      <a class="btn btn-tiktok" href="/auth/tiktok/login" style="width:100%;">Continue with TikTok</a>
+      <div class="divider">or register with email</div>
+      <form method="post" action="/register">
+        <input type="hidden" name="plan" value="{html.escape(plan)}" />
+        <div style="margin-bottom:14px;">
+          <label class="field-label" for="name">Full Name or Creator Name</label>
+          <input id="name" name="name" type="text" required autofocus placeholder="Alex Rivera" />
+        </div>
+        <div style="margin-bottom:14px;">
+          <label class="field-label" for="email">Email Address</label>
+          <input id="email" name="email" type="email" required autocomplete="email" placeholder="alex@example.com" />
+        </div>
+        <div style="margin-bottom:16px;">
+          <label class="field-label" for="password">Password (minimum 8 characters)</label>
+          <input id="password" name="password" type="password" required minlength="8" autocomplete="new-password" />
+        </div>
+        <button class="btn btn-primary" type="submit" style="width:100%;">Create Free Account</button>
+      </form>
+      <p class="muted" style="text-align:center; margin:14px 0 0; font-size:12px;">
+        By creating an account, you agree to our <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>.
+      </p>
+      <p class="muted" style="text-align:center; margin:10px 0 0;">
+        Already have an account? <a href="/login">Sign in</a>
+      </p>
+    </div>
+    """
+    return _shell("Create Account", app_name, body, nav_right)
 
 
 def render_terms(app_name: str, base_url: str) -> str:
     body = f"""
     <article class="card" style="max-width:820px; margin:0 auto; padding:32px;">
       <h1 style="margin-top:0;">Terms of Service</h1>
-      <p class="muted">Last updated: December 21, 2026 &middot; {html.escape(app_name)} ({html.escape(base_url)})</p>
+      <p class="muted">Last updated: December 24, 2026 &middot; {html.escape(app_name)} ({html.escape(base_url)})</p>
       <h3>1. Service Description</h3>
-      <p>{html.escape(app_name)} is a proprietary creator publishing studio operated by Shorts Studio that allows authorized creators to connect their TikTok accounts via TikTok Login Kit and publish original short-form videos via the official TikTok Content Posting API.</p>
-      <h3>2. Creator Authorization &amp; Compliance</h3>
-      <p>Users explicitly authorize each TikTok account through TikTok's official OAuth 2.0 consent screen. Users retain full control over video captions, privacy visibility, comment/duet/stitch permissions, and commercial content disclosures before every post.</p>
+      <p>{html.escape(app_name)} is a public multi-user creator publishing platform operated by Shorts Studio that enables registered creators, brands, and agencies to connect their TikTok accounts via TikTok Login Kit and publish original short-form videos via the official TikTok Content Posting API.</p>
+      <h3>2. User Accounts &amp; Creator Authorization</h3>
+      <p>Users may register with an email address and password or sign in via TikTok Login Kit. Each user account has its own isolated dashboard. Users explicitly authorize every TikTok channel through TikTok's official OAuth 2.0 consent screen and retain full control over video captions, privacy visibility, comment/duet/stitch permissions, and commercial content disclosures before every post.</p>
       <h3>3. Content Ownership &amp; TikTok Policies</h3>
       <p>Creators retain all intellectual property rights to videos uploaded through {html.escape(app_name)}. All content posted to TikTok must comply with TikTok's Terms of Service, Community Guidelines, Music Usage Confirmation, and Branded Content Policy.</p>
       <h3>4. Account Disconnection &amp; Termination</h3>
-      <p>Authorized users may disconnect any connected TikTok account at any time from the Studio dashboard or revoke access directly from TikTok account settings. Disconnecting immediately deletes stored OAuth tokens.</p>
+      <p>Users may disconnect any connected TikTok account at any time from their dashboard or revoke access directly from TikTok account settings. Disconnecting immediately deletes stored OAuth tokens.</p>
       <h3>5. Contact</h3>
       <p>For support or legal inquiries regarding {html.escape(app_name)}, contact: <a href="mailto:support@pingbook.co">support@pingbook.co</a>.</p>
     </article>
@@ -295,15 +444,15 @@ def render_privacy(app_name: str, base_url: str) -> str:
     body = f"""
     <article class="card" style="max-width:820px; margin:0 auto; padding:32px;">
       <h1 style="margin-top:0;">Privacy Policy</h1>
-      <p class="muted">Last updated: December 21, 2026 &middot; {html.escape(app_name)} ({html.escape(base_url)})</p>
-      <h3>1. Data We Collect from TikTok</h3>
-      <p>When you connect a TikTok account via Login Kit, {html.escape(app_name)} requests only the permissions you approve: basic profile details (<code>open_id</code>, display name, username, avatar URL), public profile statistics (follower, like, and video counts), recent video metadata (<code>video.list</code>), and video publishing permissions (<code>video.publish</code>, <code>video.upload</code>).</p>
+      <p class="muted">Last updated: December 24, 2026 &middot; {html.escape(app_name)} ({html.escape(base_url)})</p>
+      <h3>1. Data We Collect</h3>
+      <p>When you register for {html.escape(app_name)}, we store your name, email address, and salted password hash. When you connect a TikTok account via Login Kit, we request only the permissions you approve: basic profile details (<code>open_id</code>, display name, username, avatar URL), public profile statistics (follower, like, and video counts), recent video metadata (<code>video.list</code>), and video publishing permissions (<code>video.publish</code>, <code>video.upload</code>).</p>
       <h3>2. How We Use Your Data</h3>
-      <p>Profile and creator-info data are used solely to display your connected channel inside {html.escape(app_name)}, enforce your TikTok privacy and interaction settings, and upload videos you explicitly select and configure.</p>
+      <p>Your account and TikTok creator-info data are isolated to your user account and used solely to display your connected channels, enforce your TikTok privacy and interaction settings, and upload videos you explicitly select and configure.</p>
       <h3>3. Storage, Retention &amp; Deletion</h3>
-      <p>OAuth access and refresh tokens are stored privately on Shorts Studio's dedicated server solely to maintain your authorized connection. Uploaded video files are transmitted directly to TikTok's official upload endpoints and automatically removed from temporary storage immediately after transfer. Clicking <strong>Disconnect</strong> in {html.escape(app_name)} permanently deletes your account record and OAuth tokens.</p>
+      <p>OAuth access and refresh tokens are stored privately solely to maintain your authorized connection. Uploaded video files are transmitted directly to TikTok's official upload endpoints and automatically removed from temporary storage immediately after transfer. Clicking <strong>Disconnect</strong> permanently deletes your channel's OAuth tokens.</p>
       <h3>4. Data Sharing</h3>
-      <p>We do not sell, rent, or transfer TikTok user data to any third parties, advertisers, or external platforms.</p>
+      <p>We do not sell, rent, or transfer user or TikTok data to any third parties, advertisers, or external platforms.</p>
       <h3>5. Contact</h3>
       <p>For privacy or data deletion requests, contact: <a href="mailto:support@pingbook.co">support@pingbook.co</a>.</p>
     </article>
@@ -313,13 +462,16 @@ def render_privacy(app_name: str, base_url: str) -> str:
 
 def render_studio(
     app_name: str,
+    user: dict[str, Any],
     accounts: list[dict[str, Any]],
     jobs: list[dict[str, Any]],
     selected_open_id: str,
     flash_ok: str = "",
     flash_err: str = "",
 ) -> str:
-    nav_right = """
+    user_label = html.escape(user.get("name") or user.get("email") or "Creator")
+    nav_right = f"""
+      <span class="badge">{user_label}</span>
       <a class="btn btn-primary" href="/auth/tiktok/login">+ Connect TikTok Channel</a>
       <form method="post" action="/logout" style="margin:0;">
         <button class="btn" type="submit">Sign Out</button>
@@ -491,17 +643,23 @@ def render_studio(
 
     jobs_rows = ""
     for j in jobs:
+        jid = html.escape(j.get("id") or "")
         st = j.get("status") or "unknown"
         cls = "badge-ok" if st in ("submitted", "published") else ("badge-err" if st == "failed" else "badge-warn")
         tt_st = html.escape(j.get("tiktok_status") or "-")
-        err = f'<div class="muted" style="color:var(--err); margin-top:4px;">{html.escape(j["error"])}</div>' if j.get("error") else ""
+        err = f'<div class="muted" style="color:var(--err); margin-top:4px; word-break:break-word;">{html.escape(j["error"])}</div>' if j.get("error") else ""
         jobs_rows += f"""
         <div style="padding:10px 12px; border:1px solid var(--border); border-radius:9px; margin-bottom:8px; background:#0d1320;">
-          <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-            <strong>{html.escape(j.get('title','')[:72])}</strong>
+          <div style="display:flex; justify-content:space-between; gap:8px; align-items:center; flex-wrap:wrap;">
+            <strong>{html.escape(j.get('title','')[:64])}</strong>
             <span class="badge {cls}">{html.escape(st)} &middot; {tt_st}</span>
           </div>
-          <div class="muted">@{html.escape(j.get('username') or j.get('open_id','')[:10])} &middot; {html.escape(j.get('privacy_level',''))} &middot; {html.escape(j.get('mode','direct'))}</div>
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-top:4px;">
+            <span class="muted">@{html.escape(j.get('username') or j.get('open_id','')[:10])} &middot; {html.escape(j.get('privacy_level',''))} &middot; {html.escape(j.get('mode','direct'))}</span>
+            <form method="post" action="/studio/jobs/{jid}/delete" style="margin:0;">
+              <button class="btn btn-sm" type="submit" title="Remove from list">&times;</button>
+            </form>
+          </div>
           {err}
         </div>
         """
@@ -534,7 +692,6 @@ def render_studio(
           const organicOn = document.getElementById("brand-organic").checked;
           const brandedOn = document.getElementById("brand-content").checked;
 
-          // Update declaration text dynamically
           const decl = document.getElementById("declaration-box");
           if (commercialOn && brandedOn) {{
             decl.innerHTML = 'By posting, you agree to TikTok\\'s <a href="https://www.tiktok.com/legal/page/global/bc-policy/en" target="_blank" rel="noopener">Branded Content Policy</a> and <a href="https://www.tiktok.com/legal/page/global/music-usage-confirmation/en" target="_blank" rel="noopener">Music Usage Confirmation</a>.';
@@ -542,7 +699,6 @@ def render_studio(
             decl.innerHTML = 'By posting, you agree to TikTok\\'s <a href="https://www.tiktok.com/legal/page/global/music-usage-confirmation/en" target="_blank" rel="noopener">Music Usage Confirmation</a>.';
           }}
 
-          // Enforce Branded Content != SELF_ONLY
           const selfOpt = document.querySelector('#privacy-level option[value="SELF_ONLY"]');
           if (selfOpt) {{
             selfOpt.disabled = commercialOn && brandedOn;
@@ -554,7 +710,6 @@ def render_studio(
             }}
           }}
 
-          // Commercial label preview
           const lbl = document.getElementById("commercial-label-preview");
           if (commercialOn) {{
             if (brandedOn) {{
@@ -760,4 +915,4 @@ def render_studio(
     </div>
     {script}
     """
-    return _shell("Studio", app_name, body, nav_right)
+    return _shell("Dashboard", app_name, body, nav_right)

@@ -1,4 +1,4 @@
-"""FastAPI application for Shorts Studio Pro (owned TikTok multi-channel publisher)."""
+"""FastAPI application for Shorts Studio Pro (public multi-user TikTok creator SaaS)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import secrets
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -14,37 +15,63 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 from .config import Settings, load_settings
-from .db import StudioDB
+from .db import StudioDB, verify_password
 from .scheduler import execute_publish_job, scheduler_loop
-from .templates import render_landing, render_login, render_privacy, render_studio, render_terms
+from .templates import (
+    render_landing,
+    render_login,
+    render_privacy,
+    render_register,
+    render_studio,
+    render_terms,
+)
 from .tiktok import TikTokApiError, TikTokClient
 
 SESSION_COOKIE = "ssp_session"
 
 
-def _sign_session(secret: str, issued_at: int) -> str:
-    payload = f"admin:{issued_at}"
+def _sign_session(secret: str, user_id: str, issued_at: int) -> str:
+    payload = f"u:{user_id}:{issued_at}"
     sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}:{sig}"
 
 
-def _verify_session(secret: str, token: str | None) -> bool:
+def _verify_session(secret: str, token: str | None) -> str | None:
     if not token:
-        return False
+        return None
     parts = token.split(":")
-    if len(parts) != 3 or parts[0] != "admin":
-        return False
+    if len(parts) != 4 or parts[0] != "u":
+        return None
+    user_id = parts[1]
     try:
-        issued = int(parts[1])
+        issued = int(parts[2])
     except ValueError:
-        return False
+        return None
     if int(time.time()) - issued > 30 * 86400:
-        return False
-    expected = _sign_session(secret, issued)
-    return hmac.compare_digest(expected, token)
+        return None
+    expected = _sign_session(secret, user_id, issued)
+    return user_id if hmac.compare_digest(expected, token) else None
+
+
+def _is_https_request(request: Request) -> bool:
+    return (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+
+
+def _set_session_cookie(resp: RedirectResponse, secret: str, user_id: str, request: Request) -> None:
+    resp.set_cookie(
+        SESSION_COOKIE,
+        _sign_session(secret, user_id, int(time.time())),
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        max_age=30 * 86400,
+    )
 
 
 def _parse_iso_to_epoch(iso_str: str | None) -> int | None:
@@ -60,6 +87,7 @@ def _parse_iso_to_epoch(iso_str: str | None) -> int | None:
 def _safe_account_view(acc: dict[str, Any]) -> dict[str, Any]:
     return {
         "open_id": acc["open_id"],
+        "user_id": acc.get("user_id") or "",
         "username": acc.get("username") or "",
         "display_name": acc.get("display_name") or "",
         "avatar_url": acc.get("avatar_url") or "",
@@ -103,14 +131,17 @@ def create_app(
     app.state.db = db
     app.state.tiktok = tiktok
 
-    def is_logged_in(request: Request) -> bool:
-        if not cfg.admin_password:
-            return True
-        return _verify_session(cfg.session_secret, request.cookies.get(SESSION_COOKIE))
+    def current_user(request: Request) -> dict[str, Any] | None:
+        uid = _verify_session(cfg.session_secret, request.cookies.get(SESSION_COOKIE))
+        if not uid:
+            return None
+        return db.get_user_by_id(uid)
 
-    def require_admin(request: Request) -> None:
-        if not is_logged_in(request):
+    def require_user(request: Request) -> dict[str, Any]:
+        user = current_user(request)
+        if not user:
             raise HTTPException(status_code=401, detail="Authentication required")
+        return user
 
     def require_api_key(authorization: str | None = Header(default=None)) -> None:
         if not cfg.api_key:
@@ -132,7 +163,7 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> HTMLResponse:
-        return HTMLResponse(render_landing(cfg.app_name, is_logged_in(request)))
+        return HTMLResponse(render_landing(cfg.app_name, current_user(request)))
 
     @app.get("/terms", response_class=HTMLResponse)
     async def terms() -> HTMLResponse:
@@ -142,29 +173,69 @@ def create_app(
     async def privacy() -> HTMLResponse:
         return HTMLResponse(render_privacy(cfg.app_name, cfg.base_url))
 
+    @app.get("/register", response_class=HTMLResponse)
+    async def register_page(request: Request, plan: str = Query(default="free")) -> Any:
+        if current_user(request):
+            return RedirectResponse("/studio", status_code=302)
+        safe_plan = plan if plan in ("free", "pro", "agency") else "free"
+        return HTMLResponse(render_register(cfg.app_name, plan=safe_plan))
+
+    @app.post("/register")
+    async def register_submit(
+        request: Request,
+        name: str = Form(...),
+        email: str = Form(...),
+        password: str = Form(...),
+        plan: str = Form(default="free"),
+    ) -> Any:
+        clean_email = email.strip().lower()
+        clean_name = name.strip()
+        if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
+            return HTMLResponse(
+                render_register(cfg.app_name, "Please enter a valid email address.", plan=plan),
+                status_code=400,
+            )
+        if len(password) < 8:
+            return HTMLResponse(
+                render_register(cfg.app_name, "Password must be at least 8 characters long.", plan=plan),
+                status_code=400,
+            )
+        try:
+            user = db.create_user(
+                email=clean_email,
+                name=clean_name,
+                password=password,
+                plan=plan if plan in ("free", "pro", "agency") else "free",
+            )
+        except sqlite3.IntegrityError:
+            return HTMLResponse(
+                render_register(cfg.app_name, "An account with this email already exists. Please sign in.", plan=plan),
+                status_code=409,
+            )
+        resp = RedirectResponse("/studio?ok=Welcome+to+Shorts+Studio+Pro!+Connect+your+first+TikTok+channel.", status_code=302)
+        _set_session_cookie(resp, cfg.session_secret, str(user["id"]), request)
+        return resp
+
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request) -> Any:
-        if is_logged_in(request):
+        if current_user(request):
             return RedirectResponse("/studio", status_code=302)
         return HTMLResponse(render_login(cfg.app_name))
 
     @app.post("/login")
-    async def login_submit(request: Request, password: str = Form(...)) -> Any:
-        if not cfg.admin_password or not hmac.compare_digest(password, cfg.admin_password):
-            return HTMLResponse(render_login(cfg.app_name, "Invalid workspace password."), status_code=401)
-        is_https = (
-            request.url.scheme == "https"
-            or request.headers.get("x-forwarded-proto", "").lower() == "https"
-        )
+    async def login_submit(
+        request: Request,
+        email: str = Form(...),
+        password: str = Form(...),
+    ) -> Any:
+        user = db.get_user_by_email(email)
+        if not user or not verify_password(password, str(user["password_hash"])):
+            return HTMLResponse(
+                render_login(cfg.app_name, "Invalid email address or password."),
+                status_code=401,
+            )
         resp = RedirectResponse("/studio", status_code=302)
-        resp.set_cookie(
-            SESSION_COOKIE,
-            _sign_session(cfg.session_secret, int(time.time())),
-            httponly=True,
-            samesite="lax",
-            secure=is_https,
-            max_age=30 * 86400,
-        )
+        _set_session_cookie(resp, cfg.session_secret, str(user["id"]), request)
         return resp
 
     @app.post("/logout")
@@ -180,27 +251,31 @@ def create_app(
         ok: str = Query(default=""),
         err: str = Query(default=""),
     ) -> Any:
-        if not is_logged_in(request):
+        user = current_user(request)
+        if not user:
             return RedirectResponse("/login", status_code=302)
-        accounts = db.list_accounts()
+        uid = str(user["id"])
+        accounts = db.list_accounts(user_id=uid)
         selected = account if any(a["open_id"] == account for a in accounts) else (accounts[0]["open_id"] if accounts else "")
-        jobs = db.list_jobs(limit=30)
+        jobs = db.list_jobs(limit=30, user_id=uid)
         return HTMLResponse(
-            render_studio(cfg.app_name, accounts, jobs, selected, flash_ok=ok, flash_err=err)
+            render_studio(cfg.app_name, user, accounts, jobs, selected, flash_ok=ok, flash_err=err)
         )
 
     @app.get("/auth/tiktok/login")
     async def tiktok_oauth_start(request: Request) -> RedirectResponse:
-        if not is_logged_in(request):
-            return RedirectResponse("/login", status_code=302)
+        user = current_user(request)
+        uid = str(user["id"]) if user else ""
         try:
-            url, _ = tiktok.build_authorize_url()
+            url, _ = tiktok.build_authorize_url(user_id=uid)
         except TikTokApiError as exc:
-            return RedirectResponse(f"/studio?err={quote(str(exc))}", status_code=302)
+            dest = "/studio" if user else "/login"
+            return RedirectResponse(f"{dest}?err={quote(str(exc))}", status_code=302)
         return RedirectResponse(url, status_code=302)
 
     @app.get("/auth/tiktok/callback")
     async def tiktok_oauth_callback(
+        request: Request,
         code: str = Query(default=""),
         state: str = Query(default=""),
         error: str = Query(default=""),
@@ -212,19 +287,25 @@ def create_app(
         if not code or not state:
             return RedirectResponse(f"/studio?err={quote('Missing OAuth code or state.')}", status_code=302)
         try:
-            acc = await tiktok.exchange_code(code, state)
+            acc, owner_uid = await tiktok.exchange_code(code, state)
         except TikTokApiError as exc:
             return RedirectResponse(f"/studio?err={quote(str(exc))}", status_code=302)
         uname = acc.get("username") or acc.get("display_name") or acc["open_id"]
-        return RedirectResponse(
+        resp = RedirectResponse(
             f"/studio?account={quote(acc['open_id'])}&ok={quote(f'Connected TikTok channel: {uname}')}",
             status_code=302,
         )
+        if not current_user(request):
+            _set_session_cookie(resp, cfg.session_secret, owner_uid, request)
+        return resp
 
     @app.post("/studio/accounts/{open_id}/refresh")
     async def studio_refresh_account(open_id: str, request: Request) -> RedirectResponse:
-        if not is_logged_in(request):
+        user = current_user(request)
+        if not user:
             return RedirectResponse("/login", status_code=302)
+        if not db.get_account(open_id, user_id=str(user["id"])):
+            return RedirectResponse("/studio?err=Channel+not+found", status_code=302)
         try:
             await tiktok.refresh_account_token(open_id)
             return RedirectResponse(
@@ -236,20 +317,39 @@ def create_app(
 
     @app.post("/studio/accounts/{open_id}/disconnect")
     async def studio_disconnect_account(open_id: str, request: Request) -> RedirectResponse:
-        if not is_logged_in(request):
+        user = current_user(request)
+        if not user:
             return RedirectResponse("/login", status_code=302)
-        db.delete_account(open_id)
+        db.delete_account(open_id, user_id=str(user["id"]))
         return RedirectResponse(f"/studio?ok={quote('TikTok channel disconnected.')}", status_code=302)
 
+    @app.post("/studio/jobs/{job_id}/delete")
+    async def studio_delete_job(job_id: str, request: Request) -> RedirectResponse:
+        user = current_user(request)
+        if not user:
+            return RedirectResponse("/login", status_code=302)
+        job = db.get_job(job_id, user_id=str(user["id"]))
+        if job and job.get("video_path"):
+            try:
+                Path(job["video_path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        db.delete_job(job_id, user_id=str(user["id"]))
+        return RedirectResponse("/studio", status_code=302)
+
     @app.get("/studio/accounts/{open_id}/creator-info")
-    async def studio_creator_info(open_id: str, _auth: None = Depends(require_admin)) -> dict[str, Any]:
+    async def studio_creator_info(open_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        if not db.get_account(open_id, user_id=str(user["id"])):
+            raise HTTPException(status_code=404, detail="Connected TikTok channel not found")
         try:
             return await tiktok.query_creator_info(open_id)
         except TikTokApiError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
     @app.get("/studio/accounts/{open_id}/videos")
-    async def studio_recent_videos(open_id: str, _auth: None = Depends(require_admin)) -> dict[str, Any]:
+    async def studio_recent_videos(open_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        if not db.get_account(open_id, user_id=str(user["id"])):
+            raise HTTPException(status_code=404, detail="Connected TikTok channel not found")
         try:
             videos = await tiktok.fetch_video_list(open_id)
             return {"videos": videos}
@@ -258,6 +358,7 @@ def create_app(
 
     async def _handle_publish_submission(
         *,
+        user_id: str | None,
         open_id: str,
         video: UploadFile,
         title: str,
@@ -270,7 +371,8 @@ def create_app(
         brand_organic_toggle: bool,
         publish_at: str | None,
     ) -> dict[str, Any]:
-        if not db.get_account(open_id):
+        acc = db.get_account(open_id, user_id=user_id)
+        if not acc:
             raise HTTPException(status_code=404, detail=f"Connected TikTok account not found: {open_id}")
         if mode not in ("direct", "inbox"):
             raise HTTPException(status_code=400, detail="mode must be 'direct' or 'inbox'")
@@ -302,6 +404,7 @@ def create_app(
         is_future = publish_epoch is not None and publish_epoch > int(time.time()) + 15
         job_record = {
             "id": job_id,
+            "user_id": str(acc.get("user_id") or user_id or ""),
             "open_id": open_id,
             "mode": mode,
             "title": title.strip()[:2200],
@@ -328,7 +431,7 @@ def create_app(
 
     @app.post("/studio/publish")
     async def studio_publish(
-        _auth: None = Depends(require_admin),
+        user: dict[str, Any] = Depends(require_user),
         open_id: str = Form(...),
         video: UploadFile = File(...),
         title: str = Form(...),
@@ -342,6 +445,7 @@ def create_app(
         publish_at: str | None = Form(default=None),
     ) -> dict[str, Any]:
         return await _handle_publish_submission(
+            user_id=str(user["id"]),
             open_id=open_id,
             video=video,
             title=title,
@@ -356,8 +460,8 @@ def create_app(
         )
 
     @app.get("/studio/jobs/{job_id}/status")
-    async def studio_job_status(job_id: str, _auth: None = Depends(require_admin)) -> dict[str, Any]:
-        job = db.get_job(job_id)
+    async def studio_job_status(job_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        job = db.get_job(job_id, user_id=str(user["id"]))
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
         tt_data = None
@@ -384,7 +488,7 @@ def create_app(
         try:
             return await tiktok.query_creator_info(open_id)
         except TikTokApiError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(status_code=422, detail=str(exc))
 
     @app.post("/api/v1/publish")
     async def api_publish(
@@ -402,6 +506,7 @@ def create_app(
         publish_at: str | None = Form(default=None),
     ) -> dict[str, Any]:
         return await _handle_publish_submission(
+            user_id=None,
             open_id=open_id,
             video=video,
             title=title,

@@ -1,8 +1,10 @@
-"""SQLite persistence for connected TikTok channels, OAuth states, and publishing queue."""
+"""SQLite persistence for multi-user Shorts Studio Pro accounts, TikTok channels, and jobs."""
 
 from __future__ import annotations
 
-import json
+import hashlib
+import hmac
+import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -11,14 +13,25 @@ from typing import Any, Iterator
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    password_hash TEXT NOT NULL,
+    plan TEXT NOT NULL DEFAULT 'free',
+    created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS oauth_states (
     state TEXT PRIMARY KEY,
     code_verifier TEXT NOT NULL,
+    user_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tiktok_accounts (
     open_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT '',
     username TEXT NOT NULL DEFAULT '',
     display_name TEXT NOT NULL DEFAULT '',
     avatar_url TEXT NOT NULL DEFAULT '',
@@ -35,6 +48,7 @@ CREATE TABLE IF NOT EXISTS tiktok_accounts (
 
 CREATE TABLE IF NOT EXISTS publish_jobs (
     id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT '',
     open_id TEXT NOT NULL,
     mode TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -58,12 +72,40 @@ CREATE TABLE IF NOT EXISTS publish_jobs (
 """
 
 
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    parts = stored_hash.split("$")
+    if len(parts) != 3 or parts[0] != "scrypt":
+        return False
+    try:
+        salt = bytes.fromhex(parts[1])
+        expected = bytes.fromhex(parts[2])
+    except ValueError:
+        return False
+    actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return hmac.compare_digest(actual, expected)
+
+
 class StudioDB:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as conn:
             conn.executescript(SCHEMA_SQL)
+            for stmt in (
+                "ALTER TABLE oauth_states ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE tiktok_accounts ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE publish_jobs ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    conn.execute(stmt)
+                except sqlite3.OperationalError:
+                    pass
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -75,26 +117,72 @@ class StudioDB:
         finally:
             conn.close()
 
-    def save_oauth_state(self, state: str, code_verifier: str) -> None:
+    # --- Users ---
+
+    def create_user(self, *, email: str, name: str, password: str, plan: str = "free") -> dict[str, Any]:
+        norm_email = email.strip().lower()
+        uid = f"usr_{secrets.token_hex(8)}"
+        now = int(time.time())
+        pw_hash = hash_password(password)
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO users (id, email, name, password_hash, plan, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (uid, norm_email, name.strip() or norm_email.split("@")[0], pw_hash, plan, now),
+            )
+        return self.get_user_by_id(uid) or {"id": uid, "email": norm_email, "name": name, "plan": plan}
+
+    def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM users WHERE email = ?", (email.strip().lower(),)).fetchone()
+            return dict(row) if row else None
+
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_or_create_tiktok_user(self, open_id: str, display_name: str, username: str) -> dict[str, Any]:
+        """Find owner of existing TikTok channel or create a new user for TikTok Login Kit sign-in."""
+        existing_acc = self.get_account(open_id)
+        if existing_acc and existing_acc.get("user_id"):
+            owner = self.get_user_by_id(str(existing_acc["user_id"]))
+            if owner:
+                return owner
+        synthetic_email = f"tiktok_{hashlib.sha256(open_id.encode('utf-8')).hexdigest()[:16]}@users.studio.pingbook.co"
+        user = self.get_user_by_email(synthetic_email)
+        if user:
+            return user
+        return self.create_user(
+            email=synthetic_email,
+            name=display_name or username or "TikTok Creator",
+            password=secrets.token_urlsafe(24),
+            plan="free",
+        )
+
+    # --- OAuth State ---
+
+    def save_oauth_state(self, state: str, code_verifier: str, user_id: str = "") -> None:
         now = int(time.time())
         with self._conn() as conn:
             conn.execute("DELETE FROM oauth_states WHERE created_at < ?", (now - 900,))
             conn.execute(
-                "INSERT OR REPLACE INTO oauth_states (state, code_verifier, created_at) VALUES (?, ?, ?)",
-                (state, code_verifier, now),
+                "INSERT OR REPLACE INTO oauth_states (state, code_verifier, user_id, created_at) VALUES (?, ?, ?, ?)",
+                (state, code_verifier, user_id, now),
             )
 
-    def pop_oauth_state(self, state: str) -> str | None:
+    def pop_oauth_state(self, state: str) -> tuple[str, str] | None:
         now = int(time.time())
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT code_verifier, created_at FROM oauth_states WHERE state = ?",
+                "SELECT code_verifier, user_id, created_at FROM oauth_states WHERE state = ?",
                 (state,),
             ).fetchone()
             conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
             if not row or (now - int(row["created_at"])) > 900:
                 return None
-            return str(row["code_verifier"])
+            return str(row["code_verifier"]), str(row["user_id"] or "")
+
+    # --- TikTok Accounts ---
 
     def upsert_account(self, data: dict[str, Any]) -> None:
         now = int(time.time())
@@ -102,12 +190,13 @@ class StudioDB:
             conn.execute(
                 """
                 INSERT INTO tiktok_accounts (
-                    open_id, username, display_name, avatar_url,
+                    open_id, user_id, username, display_name, avatar_url,
                     follower_count, likes_count, video_count,
                     access_token, refresh_token, token_scope,
                     expires_at, refresh_expires_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(open_id) DO UPDATE SET
+                    user_id = CASE WHEN excluded.user_id != '' THEN excluded.user_id ELSE tiktok_accounts.user_id END,
                     username = excluded.username,
                     display_name = excluded.display_name,
                     avatar_url = excluded.avatar_url,
@@ -123,6 +212,7 @@ class StudioDB:
                 """,
                 (
                     data["open_id"],
+                    data.get("user_id") or "",
                     data.get("username") or "",
                     data.get("display_name") or "",
                     data.get("avatar_url") or "",
@@ -138,24 +228,44 @@ class StudioDB:
                 ),
             )
 
-    def list_accounts(self) -> list[dict[str, Any]]:
+    def list_accounts(self, user_id: str | None = None) -> list[dict[str, Any]]:
         with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM tiktok_accounts ORDER BY updated_at DESC"
-            ).fetchall()
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM tiktok_accounts WHERE user_id = ? ORDER BY updated_at DESC",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM tiktok_accounts ORDER BY updated_at DESC"
+                ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_account(self, open_id: str) -> dict[str, Any] | None:
+    def get_account(self, open_id: str, user_id: str | None = None) -> dict[str, Any] | None:
         with self._conn() as conn:
-            row = conn.execute(
-                "SELECT * FROM tiktok_accounts WHERE open_id = ?",
-                (open_id,),
-            ).fetchone()
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM tiktok_accounts WHERE open_id = ? AND user_id = ?",
+                    (open_id, user_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM tiktok_accounts WHERE open_id = ?",
+                    (open_id,),
+                ).fetchone()
             return dict(row) if row else None
 
-    def delete_account(self, open_id: str) -> None:
+    def delete_account(self, open_id: str, user_id: str | None = None) -> None:
         with self._conn() as conn:
-            conn.execute("DELETE FROM tiktok_accounts WHERE open_id = ?", (open_id,))
+            if user_id is not None:
+                conn.execute(
+                    "DELETE FROM tiktok_accounts WHERE open_id = ? AND user_id = ?",
+                    (open_id, user_id),
+                )
+            else:
+                conn.execute("DELETE FROM tiktok_accounts WHERE open_id = ?", (open_id,))
+
+    # --- Publish Jobs ---
 
     def create_job(self, job: dict[str, Any]) -> None:
         now = int(time.time())
@@ -163,16 +273,17 @@ class StudioDB:
             conn.execute(
                 """
                 INSERT INTO publish_jobs (
-                    id, open_id, mode, title, privacy_level,
+                    id, user_id, open_id, mode, title, privacy_level,
                     allow_comment, allow_duet, allow_stitch,
                     brand_content_toggle, brand_organic_toggle,
                     video_path, video_size, publish_at,
                     status, tiktok_publish_id, tiktok_status, error,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job["id"],
+                    job.get("user_id") or "",
                     job["open_id"],
                     job["mode"],
                     job["title"],
@@ -222,28 +333,53 @@ class StudioDB:
         with self._conn() as conn:
             conn.execute(f"UPDATE publish_jobs SET {', '.join(fields)} WHERE id = ?", vals)
 
-    def get_job(self, job_id: str) -> dict[str, Any] | None:
+    def get_job(self, job_id: str, user_id: str | None = None) -> dict[str, Any] | None:
         with self._conn() as conn:
-            row = conn.execute("SELECT * FROM publish_jobs WHERE id = ?", (job_id,)).fetchone()
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM publish_jobs WHERE id = ? AND user_id = ?",
+                    (job_id, user_id),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM publish_jobs WHERE id = ?", (job_id,)).fetchone()
             return dict(row) if row else None
 
-    def delete_job(self, job_id: str) -> bool:
+    def delete_job(self, job_id: str, user_id: str | None = None) -> bool:
         with self._conn() as conn:
-            cur = conn.execute("DELETE FROM publish_jobs WHERE id = ?", (job_id,))
+            if user_id is not None:
+                cur = conn.execute(
+                    "DELETE FROM publish_jobs WHERE id = ? AND user_id = ?",
+                    (job_id, user_id),
+                )
+            else:
+                cur = conn.execute("DELETE FROM publish_jobs WHERE id = ?", (job_id,))
             return cur.rowcount > 0
 
-    def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_jobs(self, limit: int = 50, user_id: str | None = None) -> list[dict[str, Any]]:
         with self._conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT j.*, a.username, a.display_name, a.avatar_url
-                FROM publish_jobs j
-                LEFT JOIN tiktok_accounts a ON a.open_id = j.open_id
-                ORDER BY j.created_at DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            if user_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT j.*, a.username, a.display_name, a.avatar_url
+                    FROM publish_jobs j
+                    LEFT JOIN tiktok_accounts a ON a.open_id = j.open_id
+                    WHERE j.user_id = ?
+                    ORDER BY j.created_at DESC
+                    LIMIT ?
+                    """,
+                    (user_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT j.*, a.username, a.display_name, a.avatar_url
+                    FROM publish_jobs j
+                    LEFT JOIN tiktok_accounts a ON a.open_id = j.open_id
+                    ORDER BY j.created_at DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def due_scheduled_jobs(self, now_ts: int) -> list[dict[str, Any]]:
